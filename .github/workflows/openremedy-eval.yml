@@ -1,0 +1,162 @@
+name: OpenRemedy Java/Maven Spring Boot E2E Evaluation (WebGoat)
+
+on:
+  workflow_dispatch:
+    inputs:
+      open-pr:
+        description: "Open real GitHub PRs on this Java/Maven evaluation mirror"
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  evaluate-webgoat:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Java/Maven Evaluation Mirror (WebGoat/WebGoat)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Java 25 (Temurin) & Python 3.12
+        uses: actions/setup-java@v4
+        with:
+          distribution: "temurin"
+          java-version: "25"
+          cache: "maven"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Warm Maven Cache & Verify Baseline Build
+        run: |
+          chmod +x ./mvnw
+          ./mvnw test-compile -B -q
+
+      - name: Install OpenRemedy v1.5.0, Checkov & Semgrep
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "git+https://github.com/qlucent/openremedy.git@v1.5.0" checkov semgrep
+
+      - name: Install Trivy
+        run: |
+          curl -sfL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh | sh -s -- -b /usr/local/bin
+
+      - name: Run Real Pre-Remediation Scans (Trivy FS + Config, Checkov, Semgrep)
+        run: |
+          mkdir -p /tmp/eval-wg
+          trivy fs --format json --output /tmp/eval-wg/trivy-fs.json . || true
+          trivy config --format json --output /tmp/eval-wg/trivy-cfg.json Dockerfile Dockerfile_desktop || true
+          checkov -f Dockerfile -f Dockerfile_desktop --output json > /tmp/eval-wg/checkov.json || true
+          semgrep scan --config auto --json --output /tmp/eval-wg/semgrep.json src/main/java/org/owasp/webgoat/container/ || true
+
+      - name: Configure Git Identity
+        run: |
+          git config user.name "qlucent"
+          git config user.email "228989554+qlucent@users.noreply.github.com"
+
+      - name: Run OpenRemedy v1.5.0 Remediation (Maven Compile-Gated + RAG + Trajectory Telemetry)
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          PR_FLAG="--dry-run"
+          if [ "${{ inputs.open-pr }}" = "true" ]; then
+            PR_FLAG="--open-pr"
+          fi
+          openremedy remediate \
+            --repo . \
+            --trivy /tmp/eval-wg/trivy-fs.json \
+            --trivy /tmp/eval-wg/trivy-cfg.json \
+            --checkov /tmp/eval-wg/checkov.json \
+            --semgrep /tmp/eval-wg/semgrep.json \
+            --github-repo "${{ github.repository }}" \
+            --sandbox local \
+            ${PR_FLAG} \
+            --trajectory-file /tmp/eval-wg/trajectories.jsonl \
+            --memory-file /tmp/eval-wg/fix_memory.jsonl \
+            --summary-out /tmp/eval-wg/summary.md \
+            --json-out /tmp/eval-wg/outcomes.json
+
+      - name: Run Real JUnit Unit Test Suite on Every Opened PR Branch & Audit RAG/Fine-Tune Datasets
+        run: |
+          openremedy export-dataset --input /tmp/eval-wg/trajectories.jsonl --format sft --output /tmp/eval-wg/sft.jsonl || true
+          openremedy export-dataset --input /tmp/eval-wg/trajectories.jsonl --format dpo --output /tmp/eval-wg/dpo.jsonl || true
+          openremedy export-dataset --input /tmp/eval-wg/trajectories.jsonl --format rlvr --output /tmp/eval-wg/rlvr.jsonl || true
+          python - <<'PY'
+          import json, re, subprocess
+          from pathlib import Path
+
+          outcomes = json.loads(Path("/tmp/eval-wg/outcomes.json").read_text(encoding="utf-8"))
+          lines = [
+              "## Java/Maven Real Build & JUnit Test Verification per PR Branch",
+              "",
+              "| FixUnit | Domain | Target File(s) | Blast Risk | Draft | PR | `./mvnw test` (JUnit 5) |",
+              "| :--- | :--- | :--- | :---: | :---: | :--- | :--- |",
+          ]
+          for o in outcomes:
+              if o.get("status") != "pr_opened":
+                  continue
+              fu = o["fix_unit"]
+              branch = f"openremedy/{fu['id'].lower()}"
+              subprocess.run(["git", "checkout", branch], check=True)
+              r = subprocess.run(
+                  ["./mvnw", "test", "-B", "-DskipITs", "-Dtest=org.owasp.webgoat.container.**.*Test"],
+                  capture_output=True, text=True,
+              )
+              m = re.findall(r"Tests run: (\d+), Failures: (\d+), Errors: (\d+)", r.stdout)
+              stat = f" ({m[-1][0]} run, {m[-1][1]} fail, {m[-1][2]} err)" if m else ""
+              verdict = f"**{'PASS' if r.returncode == 0 else 'FAIL'}**{stat}"
+              imp = o.get("impact") or {}
+              lines.append(
+                  f"| `{fu['id']}` | `{fu['domain']}` | `{', '.join((fu.get('target_files') or [])[:2])}` | "
+                  f"`{str(imp.get('risk_level', 'low')).upper()}` | {'Yes' if o.get('draft') else 'No'} | "
+                  f"{o.get('pr_url') or '-'} | {verdict} |"
+              )
+          subprocess.run(["git", "checkout", "main"], check=False)
+
+          traj_lines = [json.loads(l) for l in Path("/tmp/eval-wg/trajectories.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()] if Path("/tmp/eval-wg/trajectories.jsonl").exists() else []
+          mem_lines = [l for l in Path("/tmp/eval-wg/fix_memory.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()] if Path("/tmp/eval-wg/fix_memory.jsonl").exists() else []
+          sft_n = len([l for l in Path("/tmp/eval-wg/sft.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]) if Path("/tmp/eval-wg/sft.jsonl").exists() else 0
+          dpo_n = len([l for l in Path("/tmp/eval-wg/dpo.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]) if Path("/tmp/eval-wg/dpo.jsonl").exists() else 0
+          rlvr_n = len([l for l in Path("/tmp/eval-wg/rlvr.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]) if Path("/tmp/eval-wg/rlvr.jsonl").exists() else 0
+          passed_t = sum(1 for t in traj_lines if t.get("build_passed") and t.get("tests_passed") and t.get("policy_guard_passed"))
+          failed_t = len(traj_lines) - passed_t
+          fail_reasons = sorted({r for t in traj_lines for r in (t.get("failure_reasons") or [])})
+
+          lines.extend([
+              "",
+              "## Fine-Tuning & Fix-Memory RAG Capture Audit",
+              f"- **Trajectories Logged (`trajectories.jsonl`):** `{len(traj_lines)}` total (`{passed_t}` verified passes, `{failed_t}` recorded failures)",
+              f"- **Failure Reasons Captured for DPO/RLVR:** `{fail_reasons or ['none']}`",
+              f"- **Fix-Memory RAG Entries (`fix_memory.jsonl`):** `{len(mem_lines)}` redacted verified patches stored",
+              f"- **Exported Fine-Tuning Datasets:** SFT=`{sft_n}`, DPO=`{dpo_n}`, RLVR=`{rlvr_n}`",
+          ])
+          md = "\n".join(lines) + "\n"
+          Path("/tmp/eval-wg/verification.md").write_text(md, encoding="utf-8")
+          print(md)
+          PY
+
+      - name: Publish Summary
+        if: always()
+        run: |
+          cat /tmp/eval-wg/summary.md >> "$GITHUB_STEP_SUMMARY" || true
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          cat /tmp/eval-wg/verification.md >> "$GITHUB_STEP_SUMMARY" || true
+
+      - name: Upload Java/Maven E2E & Fine-Tune Artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: webgoat-e2e-results
+          path: |
+            /tmp/eval-wg/summary.md
+            /tmp/eval-wg/verification.md
+            /tmp/eval-wg/outcomes.json
+            /tmp/eval-wg/trajectories.jsonl
+            /tmp/eval-wg/fix_memory.jsonl
+            /tmp/eval-wg/sft.jsonl
+            /tmp/eval-wg/dpo.jsonl
+            /tmp/eval-wg/rlvr.jsonl

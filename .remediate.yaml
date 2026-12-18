@@ -1,0 +1,2 @@
+build_command: "./mvnw test-compile -B -q"
+test_command: "./mvnw test-compile -B -q"

@@ -1,0 +1,13 @@
+min_severity: high
+max_prs_per_run: 5
+max_retries: 1
+max_diff_lines: 250
+skip_unfixed_packages: true
+auto_draft_min_risk: medium
+auto_assign_codeowners: true
+blocked_paths:
+  - ".github/workflows/**"
+semver:
+  patch: open_pr
+  minor: open_pr
+  major: draft_pr
